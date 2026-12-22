@@ -202,6 +202,7 @@ The reference backends include this pattern - swap the in-memory `Map` for Redis
 
 ## Security checklist
 
+- **Reject duplicate JSON keys.** If the raw payload contains duplicate object keys (e.g. two `"body"` properties), standard parsers may verify a signature over the first value while fulfilment reads the last. Return **400** with strict parsing; derive `orderId` / `status` / dedup keys only from the verified body substring. See PVULN-8158 / reference backends v0.0.6+.
 - **TLS required.** Paytm rejects self-signed certs in production. Use a real CA-signed cert.
 - **IP allowlist:** Paytm's webhook source IPs are published on the dashboard. Add to firewall allowlist if you have one. Don't rely on this alone - signature verification is the real check.
 - **Reject unauthenticated requests:** any non-200 path on `/paytm/webhook` should return 401, not 404 - 404 reveals the endpoint exists but is misconfigured.
