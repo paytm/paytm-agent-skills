@@ -1,5 +1,7 @@
 package com.paytm.demo.web;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paytm.demo.config.PaytmMerchantConfig;
@@ -39,7 +41,9 @@ import org.springframework.web.bind.annotation.ResponseBody;
 @Controller
 public class PaytmWebhookController {
 
-  private static final ObjectMapper MAPPER = new ObjectMapper();
+  /** Reject duplicate JSON object keys (PVULN-8158). */
+  private static final ObjectMapper STRICT_MAPPER = new ObjectMapper()
+      .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
   // (orderId|status) - at-least-once dedup. Replace with Redis in production.
   private final Set<String> seen = ConcurrentHashMap.newKeySet();
@@ -57,9 +61,12 @@ public class PaytmWebhookController {
     return out;
   }
 
-  private synchronized void rememberEvent(JsonNode parsed) {
+  private synchronized void rememberEvent(JsonNode head, JsonNode verifiedBody) {
     if (eventLog.size() >= EVENT_LOG_MAX) eventLog.removeFirst();
-    eventLog.addLast(new LoggedEvent(Instant.now(), parsed));
+    var payload = STRICT_MAPPER.createObjectNode();
+    payload.set("head", head == null ? STRICT_MAPPER.nullNode() : head);
+    payload.set("body", verifiedBody);
+    eventLog.addLast(new LoggedEvent(Instant.now(), payload));
   }
 
   /** Audit-log entry shape - timestamp + parsed payload. */
@@ -78,23 +85,40 @@ public class PaytmWebhookController {
   @ResponseBody
   public ResponseEntity<Map<String, Object>> webhook(HttpServletRequest request) {
     String rawBody = readRawBody(request);
-    JsonNode parsed;
-    try {
-      parsed = MAPPER.readTree(rawBody == null ? "{}" : rawBody);
-    } catch (Exception e) {
-      return error(400, "invalid JSON: " + e.getMessage());
+    if (rawBody == null || rawBody.isEmpty()) {
+      return error(400, "empty body");
     }
 
-    String signature = parsed.path("head").path("signature").asText("");
+    JsonNode envelope;
+    try {
+      envelope = STRICT_MAPPER.readTree(rawBody);
+    } catch (JsonProcessingException e) {
+      String msg = e.getMessage() != null && e.getMessage().contains("duplicate")
+          ? "duplicate JSON object key"
+          : "invalid JSON: " + e.getMessage();
+      return error(400, msg);
+    }
+
+    String signature = envelope.path("head").path("signature").asText("");
     if (signature.isEmpty()) {
       return error(401, "missing head.signature");
     }
 
-    // Verify the signed body bytes (NOT a re-serialization).
     String bodyBytes = extractBodyBytes(rawBody);
     if (bodyBytes == null) {
-      bodyBytes = parsed.path("body").toString();    // best-effort fallback
+      return error(400, "missing body in payload");
     }
+
+    JsonNode verifiedBody;
+    try {
+      verifiedBody = STRICT_MAPPER.readTree(bodyBytes);
+    } catch (JsonProcessingException e) {
+      String msg = e.getMessage() != null && e.getMessage().contains("duplicate")
+          ? "duplicate JSON object key"
+          : "invalid body JSON: " + e.getMessage();
+      return error(400, msg);
+    }
+
     boolean ok;
     try {
       ok = PaytmChecksum.verifySignature(bodyBytes,
@@ -106,12 +130,11 @@ public class PaytmWebhookController {
       return error(401, "invalid signature");
     }
 
-    // Persist for audit BEFORE dedup so duplicates are visible in the log.
-    rememberEvent(parsed);
+    rememberEvent(envelope.path("head"), verifiedBody);
 
-    String orderId = parsed.path("body").path("orderId").asText("unknown");
-    String status = parsed.path("body").path("status").asText(
-        parsed.path("body").path("STATUS").asText("unknown"));
+    String orderId = verifiedBody.path("orderId").asText("unknown");
+    String status = verifiedBody.path("status").asText(
+        verifiedBody.path("STATUS").asText("unknown"));
     String dedupKey = orderId + "|" + status;
     if (!seen.add(dedupKey)) {
       Map<String, Object> body = new LinkedHashMap<>();
@@ -123,7 +146,7 @@ public class PaytmWebhookController {
     }
     if (seen.size() > 50_000) seen.clear();          // crude wrap; Redis has TTLs in real life
 
-    fulfillOrder(orderId, status, parsed);
+    fulfillOrder(orderId, status, verifiedBody);
 
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("ok", true);
@@ -182,9 +205,9 @@ public class PaytmWebhookController {
   }
 
   /** Replace with your real DB write / queue push. Keep it fast - webhook timeout is 10s. */
-  private void fulfillOrder(String orderId, String status, JsonNode parsed) {
+  private void fulfillOrder(String orderId, String status, JsonNode verifiedBody) {
     System.out.println("[paytm webhook] fulfill stub orderId=" + orderId
-        + " status=" + status + " mid=" + parsed.path("body").path("mid").asText("?"));
+        + " status=" + status + " mid=" + verifiedBody.path("mid").asText("?"));
   }
 
   private static ResponseEntity<Map<String, Object>> error(int status, String msg) {

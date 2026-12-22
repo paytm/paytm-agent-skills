@@ -58,39 +58,27 @@ Status values: same as JS Checkout — `TXN_SUCCESS`, `TXN_FAILURE`, `PENDING`.
 
 1. **Read the raw body bytes BEFORE any JSON parser touches them.** Re-serializing (`JSON.stringify(JSON.parse(body))`) reorders keys / strips whitespace and breaks the signature. Each backend ships a brace-walking raw-body extractor — use it.
 
-2. **Verify `head.signature` against the raw body** using `PaytmChecksum.verifySignature(rawBody, MERCHANT_KEY, headSignature)`. If verification fails, return **401** — do NOT process.
+2. **Parse with strict duplicate-key rejection.** Standard `JSON.parse` keeps the **last** value when a key appears twice. Reject the request with **400** if the payload contains duplicate object keys (especially two top-level `"body"` objects). Signature verification and fulfilment must use the **same** parsed body bytes.
 
-3. **Dedup on `(orderId, status)`.** Paytm delivers at-least-once; the same event can arrive multiple times. Maintain a small ring buffer (200 events is plenty in memory; use Redis / DB in prod). Idempotent dedup is the difference between "user charged once" and "user double-shipped".
+3. **Verify `head.signature` against the extracted body substring** using `PaytmChecksum.verifySignature(bodyBytes, MERCHANT_KEY, headSignature)`. If verification fails, return **401** — do NOT process. Never fall back to re-serializing `parsed.body`.
 
-4. **Return 200 fast on success or duplicate.** Paytm treats anything else as failure and retries. Return 5xx only for genuine processing errors you want retried.
+4. **Dedup on `(orderId, status)` from the verified body object only.** Paytm delivers at-least-once; the same event can arrive multiple times. Maintain a small ring buffer (200 events is plenty in memory; use Redis / DB in prod). Idempotent dedup is the difference between "user charged once" and "user double-shipped".
 
-5. **Call `fulfillOrder(event)` last.** Side-effects (DB write, queue push, email) happen after dedup. Failures here = 5xx so Paytm retries; success = 200.
+5. **Return 200 fast on success or duplicate.** Paytm treats anything else as failure and retries. Return 5xx only for genuine processing errors you want retried.
+
+6. **Call `fulfillOrder(event)` last.** Side-effects (DB write, queue push, email) happen after dedup. Failures here = 5xx so Paytm retries; success = 200.
 
 ---
 
 ## Sketched handler (Node/Express)
 
 ```js
-app.post("/paytm/webhook", express.raw({ type: "*/*" }), async (req, res) => {
-  const rawBody = req.body.toString("utf8");
-  const parsed = JSON.parse(rawBody);
-  const sig = parsed?.head?.signature;
-
-  if (!sig || !PaytmChecksum.verifySignature(rawBody, MERCHANT_KEY, sig)) {
-    return res.status(401).send("invalid signature");
-  }
-
-  const evt = parsed.body || {};
-  const dedupKey = `${evt.orderId}:${evt.status}`;
-  if (recentEvents.has(dedupKey)) return res.status(200).send("duplicate");
-  recentEvents.add(dedupKey);
-
-  try {
-    await fulfillOrder(evt);   // your business logic
-    return res.status(200).send("ok");
-  } catch (e) {
-    return res.status(500).send("retry");
-  }
+// Use the shipped webhookHandler.js (strict parse + verified body bytes).
+app.post("/paytm/webhook", express.json({
+  verify: (req, _res, buf) => { req.rawBody = buf.toString("utf8"); },
+}), async (req, res) => {
+  const result = await handleWebhook({ rawBody: req.rawBody });
+  res.status(result.httpStatus).json(result.detail || { ok: result.ok });
 });
 ```
 

@@ -2,13 +2,12 @@
 //
 // Contract:
 //   1. Read raw body bytes (we capture them in server.js via express.json verify).
-//   2. Extract head.signature; verify against the body bytes Paytm signed.
+//   2. Reject duplicate JSON keys (strict parse) before trusting the payload.
+//   3. Extract head.signature; verify against the body bytes Paytm signed.
 //      Re-serializing here would change key order / whitespace and break the
 //      signature - use the bytes Paytm sent.
-//   3. Idempotency check: (orderId, status) - Paytm retries at-least-once.
-//   4. Persist event for audit (here, just an in-memory log).
-//   5. Apply state transition (here, a stub `fulfillOrder` hook - replace with
-//      your real DB write).
+//   4. Fulfilment uses ONLY fields from the verified body substring parse.
+//   5. Idempotency check: (orderId, status) from verified body — Paytm retries at-least-once.
 //   6. Return 200 fast. Heavy lifting (emails, accounting) goes to a queue.
 //
 // PRODUCTION NOTES:
@@ -20,14 +19,21 @@
 //     handler crashes.
 import PaytmChecksum from "paytmchecksum";
 import { getPaytmConfig } from "./paytmConfig.js";
+import {
+  DuplicateJsonKeyError,
+  parseJsonRejectDuplicateKeys,
+} from "./webhookJsonStrict.mjs";
 
 const seen = new Set();                       // `${orderId}|${status}` - at-least-once dedup
 const SEEN_MAX = 50_000;
 const eventLog = [];                          // ring buffer for /paytm/webhook/events
 const EVENT_LOG_MAX = 200;
 
-function rememberEvent(parsed) {
-  eventLog.push({ at: new Date().toISOString(), payload: parsed });
+function rememberEvent(verifiedBody, head) {
+  eventLog.push({
+    at: new Date().toISOString(),
+    payload: { head: head || {}, body: verifiedBody },
+  });
   if (eventLog.length > EVENT_LOG_MAX) eventLog.shift();
 }
 
@@ -40,7 +46,7 @@ export function recentEvents() {
  * Paytm signs those bytes verbatim - re-serializing the parsed object would
  * change key order / whitespace and break the signature.
  */
-function extractBodyBytes(rawBody) {
+export function extractBodyBytes(rawBody) {
   if (!rawBody) return null;
   // Find the literal substring `"body":` then walk braces.
   const m = rawBody.match(/"body"\s*:\s*\{/);
@@ -64,19 +70,48 @@ function extractBodyBytes(rawBody) {
   return null;
 }
 
-export async function handleWebhook({ rawBody, parsed }) {
+export async function handleWebhook({ rawBody, parsed: _parsedIgnored }) {
   const cfg = getPaytmConfig();
   if (!cfg.merchantKey) {
     return { ok: false, httpStatus: 500, detail: { error: "merchant key not configured" } };
   }
 
-  const signature = parsed?.head?.signature;
+  if (!rawBody) {
+    return { ok: false, httpStatus: 400, detail: { error: "empty body" } };
+  }
+
+  let envelope;
+  try {
+    envelope = parseJsonRejectDuplicateKeys(rawBody);
+  } catch (e) {
+    const msg =
+      e instanceof DuplicateJsonKeyError
+        ? e.message
+        : `invalid JSON: ${e.message}`;
+    return { ok: false, httpStatus: 400, detail: { error: msg } };
+  }
+
+  const signature = envelope?.head?.signature;
   if (!signature) {
     return { ok: false, httpStatus: 401, detail: { error: "missing head.signature" } };
   }
 
-  // Verify the signed body bytes (NOT a re-serialization).
-  const bodyBytes = extractBodyBytes(rawBody) || JSON.stringify(parsed?.body || {});
+  const bodyBytes = extractBodyBytes(rawBody);
+  if (bodyBytes == null) {
+    return { ok: false, httpStatus: 400, detail: { error: "missing body in payload" } };
+  }
+
+  let verifiedBody;
+  try {
+    verifiedBody = parseJsonRejectDuplicateKeys(bodyBytes);
+  } catch (e) {
+    const msg =
+      e instanceof DuplicateJsonKeyError
+        ? e.message
+        : `invalid body JSON: ${e.message}`;
+    return { ok: false, httpStatus: 400, detail: { error: msg } };
+  }
+
   let signatureOk = false;
   try {
     signatureOk = PaytmChecksum.verifySignature(bodyBytes, cfg.merchantKey, signature);
@@ -87,13 +122,10 @@ export async function handleWebhook({ rawBody, parsed }) {
     return { ok: false, httpStatus: 401, detail: { error: "invalid signature" } };
   }
 
-  // Persist for audit BEFORE dedup so we can see duplicates if they arrive.
-  rememberEvent(parsed);
+  rememberEvent(verifiedBody, envelope?.head);
 
-  // Idempotency: at-least-once delivery means duplicates are normal.
-  // Key on (orderId, status) - Paytm always sets both for terminal events.
-  const orderId = parsed?.body?.orderId;
-  const status = parsed?.body?.status || parsed?.body?.STATUS;
+  const orderId = verifiedBody?.orderId;
+  const status = verifiedBody?.status || verifiedBody?.STATUS;
   const dedupKey = `${orderId || "unknown"}|${status || "unknown"}`;
   if (seen.has(dedupKey)) {
     return { ok: true, httpStatus: 200, detail: { dedup: true, orderId, status } };
@@ -101,8 +133,7 @@ export async function handleWebhook({ rawBody, parsed }) {
   if (seen.size >= SEEN_MAX) seen.clear();   // crude wrap; Redis has TTLs in real life
   seen.add(dedupKey);
 
-  // Apply state transition. Stub here - replace with your real fulfillment.
-  await fulfillOrder({ orderId, status, parsed });
+  await fulfillOrder({ orderId, status, body: verifiedBody });
 
   return { ok: true, httpStatus: 200, detail: { orderId, status } };
 }
@@ -111,7 +142,7 @@ export async function handleWebhook({ rawBody, parsed }) {
  * Replace this with your real DB write / queue push. Keep it FAST - webhook
  * timeout is 10s; queue heavy work (emails, accounting) if needed.
  */
-async function fulfillOrder({ orderId, status, parsed }) {
+async function fulfillOrder({ orderId, status, body }) {
   // eslint-disable-next-line no-console
-  console.log("[paytm webhook] fulfill stub", { orderId, status, mid: parsed?.body?.mid });
+  console.log("[paytm webhook] fulfill stub", { orderId, status, mid: body?.mid });
 }

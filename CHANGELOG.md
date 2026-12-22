@@ -3,6 +3,16 @@
 All notable changes to the `paytm` skills bundle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows [SemVer](https://semver.org/).
 
+## [0.0.6]
+
+### Security
+
+- Webhook reference receivers (Node, Python, Spring Boot, Spring legacy): reject duplicate JSON object keys; verify checksum on extracted `body` bytes and run fulfilment / dedup only on that same parsed body (fixes Bug Bounty **PVULN-8158**, **PG-41206**).
+
+### Added
+
+- Node regression tests for strict webhook JSON parsing (`scripts/backend-node/webhookHandler.test.mjs`).
+
 ## [0.0.5]
 
 ### Added

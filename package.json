@@ -1,6 +1,6 @@
 {
   "name": "paytm-agent-skills",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "One-command installer for the Paytm Payment Gateway integration skill across Claude Code, Codex, Cursor, Continue, Windsurf, Gemini CLI, and more.",
   "bin": {
     "paytm-agent-skills": "bin/cli.mjs"
@@ -29,7 +29,7 @@
   ],
   "scripts": {
     "validate": "node scripts/manifest/validate.mjs",
-    "test": "node scripts/manifest/validate.mjs && node bin/cli.mjs --version"
+    "test": "node scripts/manifest/validate.mjs && node bin/cli.mjs --version && npm install --prefix scripts/backend-node --omit=dev --silent && node --test scripts/backend-node/webhookHandler.test.mjs"
   },
   "keywords": [
     "paytm",
